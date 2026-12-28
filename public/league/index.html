@@ -314,7 +314,7 @@
 const CONFIG = {
   leagueId: '1384626278153322496',   // current season's Sleeper league ID
   highScorePayout: 10,               // $ per week to the top scorer
-  payPlayoffWeeks: false,            // true = keep paying high score during playoff weeks
+  payPlayoffWeeks: true,             // true = every playoff week pays its high score too, to any team, in the playoffs or not
   splitTies: true,                   // tie for high score splits the payout
   sims: 10000,                       // playoff simulations
 };
@@ -428,7 +428,7 @@ async function load(leagueId, opts = {}) {
   }
   const final = (bracket || []).find(m => m.p === 1);
   return {
-    league, teams, weeks, remaining, byWeek, liveWeek, playoffStart, playoffWeeks, complete, nfl, proj, games: games?.status || null, gameLeft: games?.left || null, rosterPlayers,
+    league, teams, weeks, remaining, byWeek, liveWeek, playoffStart, playoffWeeks, playoffEnd, complete, nfl, proj, games: games?.status || null, gameLeft: games?.left || null, rosterPlayers,
     leagueAvg: !!s.league_average_match, transactions: txs.flat().filter(t => t && t.status === 'complete'),
     champion: final?.w ?? null, runnerUp: final?.l ?? null, failed,
     bracket: postseason && bracket?.length ? bracket : null,
@@ -495,6 +495,8 @@ const neededIds = d => [...new Set([
 ])];
 
 // ============================== CORE STATS ==============================
+// Does this week pay a high score? Weeks after the final never do.
+const paysWeek = (d, w) => w < d.playoffStart || (CONFIG.payPlayoffWeeks && w <= d.playoffEnd);
 const regRows = (d, w) => (d.byWeek[w] || []).filter(r => d.teams[r.roster_id]);
 const pairsOf = rows => { const p = {}; for (const r of rows) if (r.matchup_id != null) (p[r.matchup_id] ||= []).push(r); return Object.values(p).filter(x => x.length === 2); };
 
@@ -510,7 +512,7 @@ function compute(d) {
     const pts = rows.map(r => r.points ?? 0);
     const hi = Math.max(...pts), lo = Math.min(...pts);
     weekStats[w] = { hi, lo };
-    if (hi > 0 && (regular || CONFIG.payPlayoffWeeks)) {
+    if (hi > 0 && paysWeek(d, w)) {
       const winners = rows.filter(r => r.points === hi).map(r => r.roster_id);
       const paid = CONFIG.splitTies ? winners : winners.slice(0, 1);
       const each = CONFIG.highScorePayout / paid.length;
@@ -845,6 +847,22 @@ function playoffOut(d) {
   for (const m of d.bracket) if (titlePath(m) && m.l != null) out.add(m.l);
   return out;
 }
+// Each team's chance of a playoff week's high score. Every team counts, in the bracket or not. It has its own random
+// draws, so the bracket odds are the same with or without it.
+function highScoreOdds(ids, m, seed, N = CONFIG.sims) {
+  const rand = rng(seed);
+  const gauss = () => { let u = 0; while (!u) u = rand(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * rand()); };
+  const top = Object.fromEntries(ids.map(id => [id, 0]));
+  for (let s = 0; s < N; s++) {
+    let hi = -Infinity, tied = [];
+    for (const id of ids) {
+      const x = m.mu[id] + TEAM_SD * gauss() * (m.frac?.[id] ?? 1) + m.sd[id] * gauss();
+      if (x > hi + 1e-6) { hi = x; tied = [id]; } else if (x > hi - 1e-6) tied.push(id);
+    }
+    for (const id of tied) top[id] += 1 / tied.length / N;
+  }
+  return top;
+}
 function simBracket(d, N = CONFIG.sims) {
   const ids = Object.keys(d.teams).map(Number);
   const { mu: avg } = scoreModel(tally(d, d.playoffStart - 1), ids);
@@ -870,7 +888,11 @@ function simBracket(d, N = CONFIG.sims) {
     }
   }
   const final = d.bracket.find(m => m.p === 1);
-  return { champ: Object.fromEntries(ids.map(id => [id, champ[id] / N])), out: playoffOut(d), done: final?.w != null,
+  // The next unsettled playoff week's high-score race, while there is one.
+  const highWeek = !d.complete && upTo < d.playoffEnd ? upTo + 1 : null;
+  const highModel = highWeek && paysWeek(d, highWeek) ? weekModel(d, highWeek, upTo, { avg }) : null;
+  const high = highModel ? { model: highModel, top: highScoreOdds(ids, highModel, 20261216 + upTo * 7919, N) } : null;
+  return { highWeek, high, champ: Object.fromEntries(ids.map(id => [id, champ[id] / N])), out: playoffOut(d), done: final?.w != null,
            champion: final?.w ?? null, match: Object.fromEntries(Object.keys(seen).map(k => [k, t1Wins[k] / seen[k]])), models };
 }
 // Title odds text: a decided bracket or a knocked-out team reads plainly instead of as a percentage.
@@ -993,6 +1015,11 @@ function headlines(b) {
         h: m.p === 1 ? `${N(m.w)} won the ${esc(d.league.season)} title` : `${N(m.w)} ${up ? 'knocked out' : 'beat'} ${N(m.l)}${r < rounds ? ` to reach the ${roundName(d, r + 1).toLowerCase()}` : ''}`,
         p: `${f2(pts(m.w))}–${f2(pts(m.l))}. ${N(m.w)} was the No. ${seed(m.w)} seed${up ? ` and ${N(m.l)} the No. ${seed(m.l)}` : ''}.` });
     }
+    const hs = c.payouts.find(p => p.week === lastWk);
+    // No ids, so it's never dropped from the recap for sharing a team with a bracket story.
+    if (hs) out.push({ s: 40, ids: [], k: `High score · ${usd(hs.each)}`,
+      h: `${hs.winners.map(N).join(' and ')} put up ${f2(hs.score)}, the best score of Week ${lastWk}`,
+      p: hs.winners.length > 1 ? `They split the ${usd(hs.each * hs.winners.length)}.` : `That wins the ${usd(hs.each)}.` });
     money();
     return out.sort((a, b) => b.s - a.s);
   }
@@ -1133,24 +1160,25 @@ function tabWeek(b) {
 const LEDGER_SHOWN = 5;
 function potBlock(b) {
   const { d, c, power } = b, odds = power.odds, pay = CONFIG.highScorePayout;
-  // A playoff week shows its live race only when playoff weeks pay (points only: the odds don't simulate them).
-  const liveW = d.liveWeek && (d.liveWeek < d.playoffStart || (CONFIG.payPlayoffWeeks && regRows(d, d.liveWeek).some(r => r.points > 0)));
-  const w = liveW ? d.liveWeek : odds.firstWeek;
-  const racing = !!w && (w < d.playoffStart || CONFIG.payPlayoffWeeks);
+  // In the playoffs the race is the next unsettled playoff week, with every team in it.
+  const ps = power.playoffs, liveW = d.liveWeek && paysWeek(d, d.liveWeek) ? d.liveWeek : null;
+  const w = liveW ?? odds.firstWeek ?? ps?.highWeek;
+  const racing = !!w && paysWeek(d, w);
   const rankIn = (arr, v) => 1 + arr.filter(x => x > v + 1e-9).length;
   const paid = c.payouts.length * pay;
   let race = '';
   if (racing) {
-    const rows = regRows(d, w), live = rows.some(r => r.points > 0), m = odds.firstWeek === w ? odds.firstModel : null;
+    const rows = regRows(d, w), live = rows.some(r => r.points > 0), m = odds.firstWeek === w ? odds.firstModel : ps?.highWeek === w ? ps.high?.model : null;
     const list = live ? rows.map(r => ({ id: r.roster_id, v: r.points ?? 0 }))
       : m ? Object.keys(d.teams).map(Number).map(id => ({ id, v: m.mu[id] })).filter(x => x.v != null) : [];
     list.sort((x, y) => y.v - x.v);
     // Each team's chance of finishing as the week's top scorer, from the same simulations as the odds. Without
     // projections the simulation can't lock in live points, so no % then.
-    const top = list.length && m ? odds.top : null;
+    const top = list.length && m ? (odds.firstWeek === w ? odds.top : ps.high.top) : null;
     // The top three (with ties). During games, also anyone further down who still shows a real chance at the $.
     const shown = list.filter((x, i) => i < 3 || x.v >= list[2].v - 1e-9 || (live && Math.round((top?.[x.id] ?? 0) * 100) >= 10));
-    const st = (live ? `Live. The highest score when Week ${w} ends wins ${usd(pay)}.` : `The highest score in Week ${w} wins ${usd(pay)}.`);
+    const all = w >= d.playoffStart ? ' Every team counts, in the playoffs or not.' : '';
+    const st = (live ? `Live. The highest score when Week ${w} ends wins ${usd(pay)}.` : `The highest score in Week ${w} wins ${usd(pay)}.`) + all;
     race = `<div class="pot-h"><span class="amt">${usd(pay)}</span><span class="what">Week ${w} high score</span><span class="st">${st}</span></div>
       ${list.length ? `<div class="cols-h"><span>${live ? 'Score' : 'Expected'}</span>${top ? `<span title="Each team's odds of the top score in Week ${w}">Chance</span>` : ''}</div>
       <ol class="race ${live ? 'live' : ''}">${shown.map(x => { const r = rankIn(list.map(y => y.v), x.v);
@@ -1381,7 +1409,7 @@ function tabTable(b) {
     + resultsByWeek(b);
 }
 
-// Every regular-season week's results as scoreboard boxes, one week at a time, led by who won that week's money.
+// Every regular-season week's results (playoff high scores are on the money card) as scoreboard boxes, one week at a time, led by who won that week's money.
 function resultsByWeek(b) {
   const { d, c, players } = b;
   const weeks = [...new Set(c.games.map(g => g.week))].sort((x, y) => y - x);
